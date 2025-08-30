@@ -13,8 +13,6 @@ use crate::demographics::Demographics;
 mod results_mgr;
 mod ticket_mgr;
 
-pub type ManifoldResult = Result<Vec<u8>, String>;
-
 #[derive(Debug, Serialize, Deserialize, Clone, Copy)]
 pub struct QueueTimeStat {
     pub id: Bytes,
@@ -23,10 +21,9 @@ pub struct QueueTimeStat {
     pub completed: SystemTime
 }
 
-pub type RunManifoldRegression = dyn Fn(Demographics) -> ManifoldResult + Sync + Send;
-struct ManifoldRegressionQueueInner {
+struct QueueInner<T: Clone> {
     /// Contains the files which have been completed.
-    results: RwLock<ResultsMgr<ManifoldResult>>,
+    results: RwLock<ResultsMgr<T>>,
 
     /// Contains a list of files which are actively being processed by a thread
     processing_files: RwLock<HashSet<Bytes>>,
@@ -40,8 +37,6 @@ struct ManifoldRegressionQueueInner {
     run_stats: Mutex<CircularQueue<QueueTimeStat>>,
 
     pool: ThreadPool,
-
-    run_manifold_regression: Box<RunManifoldRegression>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,23 +51,20 @@ pub enum JobStatus {
     Complete,
 }
 #[derive(Clone)]
-pub struct ManifoldRegressionQueue(Arc<ManifoldRegressionQueueInner>);
-impl ManifoldRegressionQueue {
+pub struct Queue<T: Clone + Send + Sync + 'static>(Arc<QueueInner<T>>);
+impl<T: Clone + Send + Sync + 'static> Queue<T> {
     /// Creates a manifold regression queue manager.
     /// 
     /// # Parameters
-    /// 
-    /// - run_manifold_regression: a function which will take demographics and produce results
+    ///
     /// - num_threads: the number of threads to call run_manifold_regression with
     /// - keep_results_for: the time to keep results before clearing from memory
     /// - keep_n_stats: keep the last n [QueueTimeStat] for requests.
-    pub fn new(run_manifold_regression: Box<RunManifoldRegression>,
-               num_threads: usize,
+    pub fn new(num_threads: usize,
                keep_results_for: Duration,
                keep_n_stats: usize) -> Self {
         Self(
-            ManifoldRegressionQueueInner {
-                run_manifold_regression,
+            QueueInner {
                 results: RwLock::new(ResultsMgr::new(keep_results_for)),
                 processing_files: Default::default(),
                 ticket_mgr: Default::default(),
@@ -103,7 +95,7 @@ impl ManifoldRegressionQueue {
         }
     }
     
-    pub async fn get_result(&self, id: &Bytes) -> Option<ManifoldResult> {
+    pub async fn get_result(&self, id: &Bytes) -> Option<T> {
         self.0.results.read().await.get_result(id).cloned()
     }
     
@@ -111,7 +103,7 @@ impl ManifoldRegressionQueue {
         self.0.run_stats.lock().await.iter().copied().collect()
     }
 
-    pub async fn queue_job(&self, demographics: Demographics) -> Bytes {
+    pub async fn queue_job(&self, job: Box<dyn FnOnce() -> T + Send + Sync>) -> Bytes {
         let uuid = Uuid::new_v4().into_bytes();
         let self_ref = self.clone();
         let enqueued = SystemTime::now();
@@ -130,7 +122,7 @@ impl ManifoldRegressionQueue {
             self_ref.0.ticket_ids.blocking_write().remove(&uuid);
 
             let started = SystemTime::now();
-            let result = (*self_ref.0.run_manifold_regression)(demographics);
+            let result = job();
             let completed = SystemTime::now();
             
             self_ref.0.processing_files.blocking_write().remove(&uuid);
